@@ -12,7 +12,8 @@ from typing import Any
 from dash import Dash, Input, Output, State, dcc, html
 
 from .controller import VerdiController, finite_range
-from .hwp_calibration import HwpCalibration
+from .hwp_calibration import EnclosurePowerModel, HwpCalibration
+from .interlock import EpiPowerInterlock
 
 
 class Monitor:
@@ -84,6 +85,9 @@ class Waveplate:
         self._stage = stage
         # Angle <-> transmission model; usable for calculations even when disconnected.
         self.calibration = calibration if calibration is not None else HwpCalibration()
+        # Optional motion check (see EpiPowerInterlock), called before any motion with
+        # (current_deg, target_deg or None for a home sweep, homed); raises to refuse.
+        self.guard: Callable[[float, float | None, bool], None] | None = None
         self._io = Lock()  # held for every stage transaction
         self._lock = Lock()  # guards the cached state below
         self._state: dict[str, Any] = {
@@ -115,6 +119,29 @@ class Waveplate:
             self._read()
         finally:
             self._io.release()
+
+    def refresh(self) -> dict[str, Any]:
+        """Blocking fresh read for callers that must act on the current angle."""
+        if self._stage is None:
+            raise RuntimeError("half-waveplate stage is not connected")
+        if self.snapshot()["busy"]:
+            raise RuntimeError("half-waveplate is moving; wait for it to finish")
+        if not self._io.acquire(timeout=5):
+            raise RuntimeError("stage I/O is unavailable; try again")
+        try:
+            self._read()
+        finally:
+            self._io.release()
+        state = self.snapshot()
+        if state["error"]:
+            raise RuntimeError(f"half-waveplate read failed: {state['error']}")
+        return state
+
+    def _check_guard(self, stage: Any, target_deg: float | None) -> None:
+        """Caller holds self._io."""
+        if self.guard is not None:
+            homed = bool(stage.get_status_bits() & stage.HOMED_STATUS_BIT)
+            self.guard(stage.get_position(), target_deg, homed)
 
     def _run(self, label: str, action: Callable[[Any], object]) -> None:
         if self._stage is None:
@@ -158,6 +185,7 @@ class Waveplate:
         )
 
         def move(stage: Any) -> None:
+            self._check_guard(stage, angle)
             target = stage.deg_to_device_units(angle)
             stage.move_to_position(angle, wait=False)
             self._track(lambda pos: abs(pos - target) <= 1, self.MOVE_TIMEOUT_S, "moving")
@@ -171,6 +199,7 @@ class Waveplate:
                 bits = stage.get_status_bits()
                 return bool(bits & stage.HOMED_STATUS_BIT) and not bits & stage.HOMING_STATUS_BIT
 
+            self._check_guard(stage, None)
             stage.home(wait=False)
             self._track(homed, self.HOME_TIMEOUT_S, "homing")
 
@@ -201,6 +230,24 @@ def _source_label(simulated: bool) -> str:
 LASER_STATE_COLORS = {"STANDBY": "#fb923c", "ON": "#4ade80", "FAULT": "#f87171"}
 SHUTTER_COLORS = {"CLOSED": "#fb923c", "OPEN": "#3b82f6"}
 HWP_MOVING_COLOR = "#facc15"
+# Radio-button labels and the BEAM PATH tile share these; other path names use white.
+PATH_COLORS = {"Epifluorescence": "#e879f9", "TIR": "#22d3ee"}
+
+
+def _path_option(name: str, disabled: bool) -> dict[str, Any]:
+    style = {"color": PATH_COLORS.get(name, "#edf4ff"), "fontWeight": "700"}
+    if disabled:
+        style["opacity"] = "0.45"
+    return {"label": html.Span(name, style=style), "value": name, "disabled": disabled}
+ALARM_STYLE = {
+    "marginBottom": "20px",
+    "padding": "14px",
+    "color": "#fee2e2",
+    "fontWeight": "600",
+    "border": "2px solid #ef4444",
+    "background": "#450a0a",
+    "borderRadius": "8px",
+}
 
 
 def _colored(text: str, colors: dict[str, str]) -> Any:
@@ -243,13 +290,29 @@ def dashboard_data(service: Monitor) -> dict[str, Any]:
     }
 
 
-def create_app(service: Monitor, waveplate: Waveplate | None = None) -> Any:
-    """Caller owns service and waveplate lifecycles. Does not connect, start threads or
-    send commands; without a waveplate the HWP controls show NOT CONNECTED."""
-    from dash import Dash, Input, Output, ctx, dcc, html
+def create_app(
+    service: Monitor,
+    waveplate: Waveplate | None = None,
+    interlock: EpiPowerInterlock | None = None,
+    power_model: EnclosurePowerModel | None = None,
+) -> Any:
+    """Caller owns service, waveplate and interlock lifecycles. Does not connect, start
+    threads or send commands; without a waveplate the HWP controls show NOT CONNECTED.
+
+    `power_model` (per-setpoint HWP calibration x AOM x spatial filter) drives the
+    enclosure-power calculator; without one it reports that no calibration is loaded.
+
+    With an interlock (built on the same waveplate), setpoint, waveplate and
+    shutter-open actions go through its power-cap checks and the beam-path radio
+    buttons drive its flip mirror. Without one there is no beam-path control and
+    no cap beyond the controller's power limit."""
+    from dash import Dash, Input, Output, State, ctx, dcc, html, no_update
 
     laser = service._controller
     hwp = waveplate if waveplate is not None else Waveplate(None)
+    if interlock is not None and interlock.waveplate is not hwp:
+        raise ValueError("interlock must be built on the same Waveplate passed to create_app")
+    path_names = list(interlock.beam_path.positions) if interlock is not None else []
 
     app = Dash(__name__, assets_folder=str(Path(__file__).with_name("assets")))
     app.title = "Verdi | Telemetry"
@@ -285,13 +348,15 @@ def create_app(service: Monitor, waveplate: Waveplate | None = None) -> Any:
             ),
             html.Div(id="error", role="alert"),
             html.Div(id="connection-warning", role="alert"),
+            html.Div(id="interlock-alarm", role="alert"),
             html.Section(
                 [
-                    tile("MEASURED POWER", "power", "Reported by controller"),
-                    tile("POWER SETPOINT", "setpoint", "Light regulation"),
+                    tile("LASER HEAD MEASURED POWER", "power", "Reported by controller"),
+                    tile("LASER HEAD POWER SETPOINT", "setpoint", "Light regulation"),
                     tile("LASER STATE", "laser", "Reported state is not a safety guarantee"),
-                    tile("SAFETY SHUTTER", "shutter", "Not an experimental modulator"),
+                    tile("LASER SHUTTER", "shutter", "Not an experimental modulator"),
                     tile("HWP ANGLE", "hwp-angle", "K10CR2 rotator", "hwp-angle-detail"),
+                    tile("BEAM PATH", "beam-path-tile", "MFF101 flip mirror", "beam-path-detail"),
                 ],
                 className="tiles",
             ),
@@ -383,8 +448,13 @@ def create_app(service: Monitor, waveplate: Waveplate | None = None) -> Any:
                                         "color": "#edf4ff",
                                     },
                                 ),
+                                html.Small(
+                                    id="enclosure-max",
+                                    style={"display": "block", "marginTop": "0.5rem",
+                                           "fontSize": "16px", "lineHeight": "1.35"},
+                                ),
                                 html.Button(
-                                    "Apply enclosure power",
+                                    "Calculate HWP angle",
                                     id="apply-enclosure-power",
                                     n_clicks=0,
                                     style={
@@ -427,7 +497,7 @@ def create_app(service: Monitor, waveplate: Waveplate | None = None) -> Any:
                 ),
                 html.Div(
                     [
-                        html.H2("Half-Waveplate"),
+                        html.H2("Half-Waveplate (HWP)"),
                         html.Div(
                             [
                                 html.Label(
@@ -510,6 +580,36 @@ def create_app(service: Monitor, waveplate: Waveplate | None = None) -> Any:
                         ),
                         html.Div(
                             id="hwp-result",
+                            role="status",
+                            style={"marginTop": "0.75rem", "fontSize": "0.95rem"},
+                        ),
+                    ],
+                    className="panel",
+                    style={"flex": "1 1 260px", "minWidth": "220px"},
+                ),
+                html.Div(
+                    [
+                        html.H2("Beam Path"),
+                        dcc.RadioItems(
+                            id="beam-path",
+                            options=[_path_option(name, True) for name in path_names],
+                            value=None,
+                            labelStyle={
+                                "display": "block",
+                                "padding": "0.6rem 0",
+                                "fontSize": "1.05rem",
+                                "cursor": "pointer",
+                            },
+                            inputStyle={"marginRight": "0.6rem", "transform": "scale(1.3)"},
+                            style={"marginTop": "0.75rem"},
+                        ),
+                        html.Small(
+                            "No flip mirror configured" if interlock is None else "",
+                            id="beam-path-limit",
+                            style={"display": "block", "marginTop": "0.5rem"},
+                        ),
+                        html.Div(
+                            id="beam-path-result",
                             role="status",
                             style={"marginTop": "0.75rem", "fontSize": "0.95rem"},
                         ),
@@ -639,6 +739,12 @@ def create_app(service: Monitor, waveplate: Waveplate | None = None) -> Any:
                                     "gap": "0.75rem",
                                     "marginTop": "0.75rem",
                                 },
+                            ),
+                            html.Div(
+                                id="motion-lock-note",
+                                role="status",
+                                style={"marginTop": "0.75rem", "fontSize": "0.95rem",
+                                       "color": HWP_MOVING_COLOR},
                             ),
                             html.Div(
                                 id="control-result",
@@ -782,53 +888,89 @@ def create_app(service: Monitor, waveplate: Waveplate | None = None) -> Any:
     )
     def apply_power_setpoint(_clicks: int, value: object) -> str:
         try:
-            laser.set_power_w(value)
-        except (ValueError, OSError, PermissionError) as exc:
+            if interlock is not None:
+                interlock.set_power_w(value)  # checks the cap, then sets and re-polls
+            else:
+                laser.set_power_w(value)
+                # Full re-poll, not a narrow patch: if the laser is ON, a setpoint
+                # change also moves measured power and diode current as the servo
+                # settles, so only patching set_power_w would leave those stale.
+                service.poll_once()
+        except (ValueError, OSError, PermissionError, RuntimeError) as exc:
             return f"Rejected / failed: {exc}"
-        # Full re-poll, not a narrow patch: if the laser is ON, a setpoint
-        # change also moves measured power and diode current as the servo
-        # settles, so only patching set_power_w would leave those stale.
-        service.poll_once()
         return "Setpoint request completed; monitor readback will show the reported value."
+
+    def fresh_setpoint_w() -> float:
+        """Laser setpoint from the latest cached sample; raises if missing or stale."""
+        snapshot = service.snapshot()
+        samples = snapshot["history"]
+        status = samples[-1]["status"] if samples else None
+        age_s = snapshot["age_s"]
+        if status is None or age_s is None:
+            raise RuntimeError("no current laser reading")
+        if age_s > max(5.0, 3 * snapshot["interval_s"] + 2 * status["duration_s"]):
+            raise RuntimeError("laser reading is stale")
+        return float(status["set_power_w"])
+
+    def chain_text(model: EnclosurePowerModel) -> str:
+        return (
+            f"HWP+PBS × AOM {model.aom_transmission:.0%} × "
+            f"spatial filter {model.spatial_filter_transmission:.0%}"
+        )
+
+    @app.callback(
+        Output("enclosure-max", "children"),
+        Input("refresh", "n_intervals"),
+    )
+    def refresh_enclosure_max(_tick: int) -> str:
+        # Cached laser sample only; no I/O.
+        if power_model is None:
+            return "No HWP calibration loaded (hwp_calibration.json): calculator unavailable."
+        try:
+            setpoint = fresh_setpoint_w()
+            if setpoint <= 0:
+                return "Laser setpoint is 0 W: nothing to send."
+            fraction = power_model.max_fraction(setpoint)
+        except (RuntimeError, ValueError) as exc:
+            return f"Max output unavailable: {exc}."
+        return (
+            f"At {setpoint:.3f} W setpoint: max {fraction:.2%} = {setpoint * fraction:.3f} W "
+            f"out of the enclosure ({power_model.calibration.basis(setpoint)}; "
+            f"{chain_text(power_model)})."
+        )
 
     @app.callback(
         Output("enclosure-power-result", "children"),
+        Output("hwp-angle-input", "value"),
         Input("apply-enclosure-power", "n_clicks"),
         State("enclosure-power-input", "value"),
         prevent_initial_call=True,
     )
-    def apply_enclosure_power(_clicks: int, value: object) -> str:
-        snapshot = service.snapshot()
-        samples = snapshot["history"]
-        sample = samples[-1] if samples else None
-        status = sample["status"] if sample else None
-        age_s = snapshot["age_s"]
-
-        if status is None or age_s is None:
-            return "Cannot set enclosure power: no valid laser-head power reading."
-        if age_s > max(5.0, 3 * snapshot["interval_s"] + 2 * status["duration_s"]):
-            return "Cannot set enclosure power: laser-head power reading is stale."
-
+    def apply_enclosure_power(_clicks: int, value: object) -> tuple[str, Any]:
+        """Calculation only: fills the HWP target box; the operator clicks Move."""
+        if power_model is None:
+            return "No HWP calibration loaded (hwp_calibration.json).", no_update
         try:
-            head_power_w = finite_range(
-                status["power_w"], 0, float("inf"), "measured head power"
-            )
-            target_w = finite_range(value, 0, head_power_w, "enclosure power")
-            theta_deg = hwp.calibration.angle_for_power(target_w, head_power_w)
-
-            stage = getattr(laser, "rotation_stage", None)
-            if stage is None:
-                stage = getattr(laser, "stage", None)
-
-            if stage is not None and hasattr(stage, "move_to_position"):
-                stage.move_to_position(theta_deg)
-
-            return (
-                f"Stage angle: {theta_deg:.2f}° "
-                f"(requested enclosure power {target_w:.3f} W)."
-            )
-        except (TypeError, ValueError, OSError, RuntimeError) as exc:
-            return f"Rejected / failed: {exc}"
+            setpoint = fresh_setpoint_w()
+            target_w = finite_range(value, 0, float("inf"), "enclosure power")
+            if interlock is not None and interlock.limited() and target_w > interlock.limit_w:
+                return (
+                    f"Rejected: {target_w:.3f} W exceeds the "
+                    f"{interlock.limit_w * 1000:.0f} mW {interlock.limited_path} cap.",
+                    no_update,
+                )
+            current = hwp.snapshot()["angle_deg"]
+            theta = power_model.angle_for_output(target_w, setpoint, near_deg=current)
+            hwp_t = power_model.calibration.at_setpoint(setpoint).transmission(theta)
+        except (TypeError, ValueError, RuntimeError) as exc:
+            return f"Rejected: {exc}", no_update
+        return (
+            f"HWP angle {theta:.2f}° for {target_w:.3f} W out at {setpoint:.3f} W setpoint "
+            f"(HWP+PBS {hwp_t:.2%}, {power_model.calibration.basis(setpoint)}; "
+            f"{chain_text(power_model)}). Filled into the Half-Waveplate target box: "
+            "click Move to apply.",
+            round(theta, 3),
+        )
 
     @app.callback(
         Output("control-result", "children"),
@@ -851,22 +993,36 @@ def create_app(service: Monitor, waveplate: Waveplate | None = None) -> Any:
         # off the last bit of latency.
         try:
             if ctx.triggered_id == "laser-start-confirm":
-                # Objectively software-checkable preconditions from
-                # HARDWARE_VALIDATION.md TEST-010F. This does not replace the
-                # operator's own LBO warmup/servo-lock readiness confirmation --
-                # it only refuses the two unambiguous cases: active faults, or
-                # the shutter not already closed before enable.
-                pre = laser.status()
-                if pre["faults"]:
-                    return f"Refused: active faults reported: {pre['faults']}. Do not enable."
-                if pre["shutter_open"]:
-                    return "Refused: shutter is open. Close it before enabling the laser."
-                laser.start()
-                service.poll_once()
+
+                def checked_start() -> None:
+                    # Objectively software-checkable preconditions from
+                    # HARDWARE_VALIDATION.md TEST-010F. This does not replace the
+                    # operator's own LBO warmup/servo-lock readiness confirmation --
+                    # it only refuses the two unambiguous cases: active faults, or
+                    # the shutter not already closed before enable.
+                    pre = laser.status()
+                    if pre["faults"]:
+                        raise RuntimeError(
+                            f"Refused: active faults reported: {pre['faults']}. Do not enable."
+                        )
+                    if pre["shutter_open"]:
+                        raise RuntimeError(
+                            "Refused: shutter is open. Close it before enabling the laser."
+                        )
+                    laser.start()
+                    service.poll_once()
+
+                if interlock is not None:
+                    interlock.start_laser(checked_start)  # refused while homing / flipping
+                else:
+                    checked_start()
                 return "Laser start command completed."
             if ctx.triggered_id == "shutter-open":
-                laser.set_shutter(open=True)
-                service.poll_once()
+                if interlock is not None:
+                    interlock.open_shutter()  # refuses while the cap is violated
+                else:
+                    laser.set_shutter(open=True)
+                    service.poll_once()
                 return "Shutter open command completed."
             if ctx.triggered_id == "shutter-close":
                 laser.set_shutter(open=False)
@@ -877,7 +1033,7 @@ def create_app(service: Monitor, waveplate: Waveplate | None = None) -> Any:
                 service.poll_once()
                 return "Laser stop command completed."
         except Exception as exc:
-            return f"Command failed: {exc}"
+            return str(exc) if str(exc).startswith("Refused") else f"Command failed: {exc}"
 
         return "No control command selected."
 
@@ -899,6 +1055,15 @@ def create_app(service: Monitor, waveplate: Waveplate | None = None) -> Any:
                 True,
                 True,
             )
+        # With the interlock, homing needs laser off + shutter closed. Greyed out here
+        # from the cached sample; the interlock re-checks with fresh reads on click.
+        home_locked = locked
+        if interlock is not None:
+            samples = service.snapshot()["history"]
+            status = samples[-1]["status"] if samples else None
+            home_locked = locked or status is None or status["laser_state"] == 1 or bool(
+                status["shutter_open"]
+            )
         angle = (
             _with_unit(f"{w['angle_deg']:.2f}", "°") if w["angle_deg"] is not None else "—"
         )
@@ -916,7 +1081,21 @@ def create_app(service: Monitor, waveplate: Waveplate | None = None) -> Any:
             detail = "Homed · K10CR2 rotator"
         else:
             detail = "K10CR2 rotator"
-        return angle, detail, locked, locked
+        return angle, detail, locked, home_locked
+
+    @app.callback(
+        Output("laser-start", "disabled"),
+        Output("shutter-open", "disabled"),
+        Output("apply-power-setpoint", "disabled"),
+        Output("motion-lock-note", "children"),
+        Input("refresh", "n_intervals"),
+    )
+    def refresh_motion_lock(_tick: int) -> tuple[Any, ...]:
+        # Advisory only (cached state); the interlock refuses these server-side too.
+        reason = interlock.motion_in_progress() if interlock is not None else None
+        if reason is None:
+            return False, False, False, ""
+        return True, True, True, f"Start, Open shutter and setpoint locked: {reason}."
 
     @app.callback(
         Output("hwp-result", "children"),
@@ -928,13 +1107,108 @@ def create_app(service: Monitor, waveplate: Waveplate | None = None) -> Any:
     def apply_waveplate(_move_clicks: int, _home_clicks: int, value: object) -> str:
         try:
             if ctx.triggered_id == "hwp-move":
-                angle = hwp.move_to(value)
+                angle = (interlock.move_waveplate if interlock else hwp.move_to)(value)
                 return f"Move to {angle:.2f}° completed."
             if ctx.triggered_id == "hwp-home-confirm":
-                hwp.home()
+                (interlock.home_waveplate if interlock else hwp.home)()
                 return "Homing completed."
         except Exception as exc:
             return f"Rejected / failed: {exc}"
         return "No waveplate command selected."
+
+    @app.callback(
+        Output("beam-path", "value"),
+        Output("beam-path", "options"),
+        Output("beam-path-tile", "children"),
+        Output("beam-path-detail", "children"),
+        Output("beam-path-limit", "children"),
+        Output("interlock-alarm", "children"),
+        Output("interlock-alarm", "style"),
+        Input("refresh", "n_intervals"),
+        State("beam-path", "value"),
+    )
+    def refresh_beam_path(_tick: int, shown: str | None) -> tuple[Any, ...]:
+        # Cached state only; the caller's poll loop reads the mirror and runs enforce().
+        if interlock is None:
+            none = html.Span("NONE", style={"color": "#8999b1", "fontSize": "0.6em"})
+            return no_update, no_update, none, "No flip mirror configured", no_update, "", {}
+        s = interlock.state()
+        p = s["beam_path"]
+        limit_mw = f"{interlock.limit_w * 1000:.0f} mW"
+        # Mirror moves need the shutter closed: greyed out from the cached sample; the
+        # interlock re-checks with a fresh read on click.
+        samples = service.snapshot()["history"]
+        status = samples[-1]["status"] if samples else None
+        shutter_blocks = status is None or bool(status["shutter_open"])
+        locked = not p["connected"] or bool(p["busy"]) or shutter_blocks
+        options = [_path_option(n, locked) for n in path_names]
+        # Don't fight a click whose switch is still in progress.
+        value = no_update if p["busy"] or p["path"] == shown else p["path"]
+
+        def small(text: str, color: str) -> Any:
+            return html.Span(text, style={"color": color, "fontSize": "0.6em"})
+
+        if not p["connected"]:
+            tile_text = small("NOT CONNECTED", "#fb923c")
+            detail: Any = p["error"] or "Flip mirror unavailable"
+        elif p["busy"]:
+            tile_text = small("SWITCHING", HWP_MOVING_COLOR)
+            detail = html.Span(f"{p['busy']}…", style={"color": "#3b82f6"})
+        elif p["path"] is None:
+            tile_text = small("UNKNOWN", "#fb923c")
+            detail = p["error"] or f"Position {p['position']} (in transit?)"
+        else:
+            tile_text = html.Span(
+                "EPI" if p["path"] == "Epifluorescence" else p["path"],
+                style={"color": PATH_COLORS.get(p["path"], "#edf4ff"), "fontWeight": "700"},
+            )
+            if p["path"] == interlock.limited_path:
+                detail = f"{p['path']} · ≤ {limit_mw} out of enclosure"
+            else:
+                detail = f"{p['path']} · no enclosure cap"
+
+        now = (
+            f"Now ≈ {s['enclosure_w'] * 1000:.0f} mW out of the enclosure "
+            f"(HWP at {s['head_w']:.3f} W head). "
+            if s["enclosure_w"] is not None
+            else ""
+        )
+        if not s["limited"]:
+            limit_text = (
+                f"{now}No cap on {p['path']}. {interlock.limited_path} is capped at {limit_mw}."
+            )
+        elif not s["calibrated"]:
+            limit_text = (
+                f"{interlock.limited_path} cap ({limit_mw}) active but unverifiable: no measured "
+                "HWP calibration is loaded. Waveplate moves, setpoint increases and switching "
+                f"to {interlock.limited_path} are refused until one is."
+            )
+        else:
+            unconfirmed = "" if p["path"] == interlock.limited_path else " (mirror unconfirmed)"
+            limit_text = (
+                f"{now}{interlock.limited_path} cap {limit_mw} active{unconfirmed}. Allowed HWP "
+                f"angles at {s['head_w']:.3f} W head: {s['windows']}."
+            )
+        if shutter_blocks and p["connected"] and not p["busy"]:
+            limit_text = f"{limit_text} Close the shutter to switch paths."
+        alarm = s["alarm"] or ""
+        return value, options, tile_text, detail, limit_text, alarm, ALARM_STYLE if alarm else {}
+
+    @app.callback(
+        Output("beam-path-result", "children"),
+        Input("beam-path", "value"),
+        prevent_initial_call=True,
+    )
+    def apply_beam_path(requested: str | None) -> Any:
+        if interlock is None or requested is None:
+            return no_update
+        p = interlock.beam_path.snapshot()
+        if p["busy"] or requested == p["path"]:
+            return no_update  # the refresh syncing the radio to the mirror, not a click
+        try:
+            interlock.set_path(requested)
+        except Exception as exc:
+            return html.Span(str(exc), style={"color": "#f87171"})
+        return f"Switched to {requested}."
 
     return app
