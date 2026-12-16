@@ -14,8 +14,8 @@ beforehand at this setpoint. Each row records two ratios of the meter reading:
 Typical use:
     python calibrate_hwp.py --list-meters                              # find the PM100D
     python calibrate_hwp.py --dry-run --home --step 30                 # rotator only
-    python calibrate_hwp.py --no-laser --home --step 30 --stop 90      # meter, no beam
-    python calibrate_hwp.py --setpoint 1 --input-power-w 0.905 --home --step 0.5
+    python calibrate_hwp.py --no-laser --zero --home --step 30 --stop 90   # meter, no beam
+    python calibrate_hwp.py --setpoint 1 --input-power-w 0.905 --zero --home --step 0.5
 
 Each row is written as soon as it is measured, so Ctrl+C keeps all data so far
 (and stops the rotator). Fit the results with fit_hwp_calibration.py.
@@ -67,6 +67,12 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         "--input-power-w",
         type=float,
         help="power entering the HWP+PBS (after the isolator), measured beforehand, W",
+    )
+    p.add_argument(
+        "--zero",
+        action="store_true",
+        help="zero the meter (beam blocked) before sweeping; the front-panel delta\n"
+        "button only changes the display, not the readings this script records",
     )
     p.add_argument(
         "--allow-unhomed", action="store_true", help="sweep even if not homed (testing only)"
@@ -227,6 +233,21 @@ def main(
             "timeout_s": args.stable_timeout_s,
         }
 
+        zero_offset_w = zero_check_w = None
+        if meter is not None and args.zero:
+            prompt(
+                "\nBLOCK the beam to the meter (beam block, or the laser's front-panel "
+                "shutter), then press Enter to zero... "
+            )
+            out("Zeroing meter...")
+            zero_offset_w = meter.zero()
+            zero_check_w = meter.read_settled(**settle)["power_w"]
+            out(
+                f"Meter zeroed (offset {zero_offset_w * 1e3:.3f} mW). "
+                f"Blocked reading now {zero_check_w * 1e3:.3f} mW."
+            )
+            prompt("UNBLOCK the beam, then press Enter... ")
+
         prompt(f"\nReady to sweep {len(angles)} angles. Press Enter to start (Ctrl+C aborts)... ")
 
         out_dir = Path(args.out_dir)
@@ -250,6 +271,9 @@ def main(
             "wavelength_nm": getattr(meter, "wavelength_nm", None),
             "attenuation_db": getattr(meter, "attenuation_db", None),
             "thermopile_accelerator": getattr(meter, "accelerator", None),
+            "zeroed_by_script": zero_offset_w is not None,
+            "zero_offset_w": zero_offset_w,
+            "zero_check_w": zero_check_w,
             "step_deg": args.step,
             "settle": settle,
         }.items():
