@@ -8,6 +8,9 @@ import time
 
 from thorlabs_kinesis import integrated_stepper_motors as ism
 
+# Absolute import so this file also runs as a script (see __main__ below).
+from coherent_verdi.hwp_calibration import HwpCalibration
+
 logger = logging.getLogger(__name__)
 
 
@@ -19,8 +22,10 @@ class K10CR2:
     HOMING_STATUS_BIT = 0x00000200
     HOMED_STATUS_BIT = 0x00000400
 
-    def __init__(self, serial_id, poll_interval_ms=100):
+    def __init__(self, serial_id, poll_interval_ms=100, calibration=None):
         self.stage_serial_id = str(serial_id)
+        # HWP + PBS transmission model; ideal until a measured calibration is loaded.
+        self.calibration = calibration if calibration is not None else HwpCalibration()
         self.serial_no = c_char_p(bytes(self.stage_serial_id, "utf-8"))
         self.poll_interval_ms = poll_interval_ms
         self.current_position = None
@@ -97,6 +102,25 @@ class K10CR2:
             ),
         )
         return angle.value
+
+    def malus_law_hwp_pbs(self, angle_deg):
+        """Fraction of laser-head power transmitted through the HWP + PBS at
+        this stage angle, A*sin^2(2(angle - offset)) + B from self.calibration.
+
+        Args:
+            angle_deg (float): Stage angle in degrees.
+
+        Returns:
+            float: Transmitted fraction of head power.
+        """
+        return self.calibration.transmission(angle_deg)
+
+    def angle_for_enclosure_power(self, target_w, head_power_w):
+        """Stage angle (deg) that sends target_w to the enclosure from
+        head_power_w, choosing the solution nearest the current position."""
+        return self.calibration.angle_for_power(
+            target_w, head_power_w, near_deg=self.current_position
+        )
 
     def update_positions_callback(self):
         self.current_position = self.get_position()
@@ -208,6 +232,18 @@ class K10CR2:
 
         self.update_positions_callback()
         return self.current_position
+
+    def move_to_position_for_verdi_power(
+        self, target_w, head_power_w, wait=True, timeout_s=30
+    ):
+        """Move so that target_w reaches the enclosure from head_power_w.
+
+        The angle comes from self.calibration (see hwp_calibration.py). For
+        scripts only: the GUI computes the angle the same way but moves through
+        its Waveplate wrapper so motion stays serialized with its poller.
+        """
+        angle_deg = self.angle_for_enclosure_power(target_w, head_power_w)
+        return self.move_to_position(angle_deg, wait=wait, timeout_s=timeout_s)
 
     def stop_motion(self):
         self._check_error("ISC_StopImmediate", ism.ISC_StopImmediate(self.serial_no))
