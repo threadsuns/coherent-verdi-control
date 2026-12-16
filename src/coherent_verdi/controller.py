@@ -229,6 +229,11 @@ class VerdiController:
     def model(self) -> str:
         return self._model
 
+    @property
+    def power_limit_w(self) -> float:
+        """Highest setpoint set_power_w() accepts this session."""
+        return self._power_limit_w
+
     is_simulated = False
 
     def connect(self) -> None:
