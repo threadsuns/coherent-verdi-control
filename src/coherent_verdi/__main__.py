@@ -53,7 +53,15 @@ def main(argv: Sequence[str] | None = None) -> int:
 
             if not 1 <= args.port <= 65535:
                 raise ValueError("HTTP port must be in [1, 65535]")
+            import logging
             from threading import Event, Thread
+
+            logging.getLogger("werkzeug").setLevel(logging.ERROR)
+
+            # Simulator fixture only: a real keyswitch is physical and cannot be
+            # set remotely. Without this, Start/shutter never change simulated
+            # state, since both require the keyswitch to be on.
+            laser.set_key(True)
 
             monitor = Monitor(laser)
             app = create_app(monitor)
